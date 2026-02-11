@@ -1,0 +1,115 @@
+-- ====================================================================================
+-- DATADOG METRICS FEED VIEW (Legacy Template)
+-- ====================================================================================
+-- HINWEIS: Dies ist das ältere Template. Für neue Deployments verwende
+-- terraform/modules/governance_core/templates/datadog_feed.sql.tftpl
+-- ====================================================================================
+-- WICHTIG: Enthält Schutzfilter gegen unrealistische Werte (Epoch-Bug-Protection)
+-- ====================================================================================
+
+WITH freshness_raw AS (
+  SELECT * FROM (
+    ${freshness_query_part}
+  )
+),
+freshness_feed AS (
+  SELECT
+    scan_timestamp AS metric_timestamp,
+    'dwh.freshness.latency_seconds' AS metric_name,
+    -- SCHUTZFILTER: Unrealistische Werte werden NULL
+    CASE
+      WHEN latency_seconds IS NULL THEN NULL
+      WHEN check_method LIKE 'STREAMING%' AND latency_seconds > 604800 THEN NULL  -- >7 Tage für Streaming = ungültig
+      WHEN check_method LIKE 'BATCH%' AND latency_seconds > 2592000 THEN NULL     -- >30 Tage für Batch = ungültig
+      WHEN latency_seconds < -2592000 THEN NULL  -- Negative Werte >30 Tage in Zukunft = ungültig
+      ELSE CAST(latency_seconds AS FLOAT64)
+    END AS metric_value,
+    [
+      FORMAT("service-tier:%t", tier),
+      FORMAT("owner:%t", owner),
+      FORMAT("table_path:%s.%s.%s", monitored_project_id, monitored_dataset_id, monitored_table_id),
+      FORMAT("check_method:%t", check_method),
+      -- is_breach: NULL wenn keine Daten/ungültige Werte
+      FORMAT("is_breach:%t", CASE
+        WHEN is_breach IS NULL THEN 'unknown'
+        WHEN is_breach THEN 'true'
+        ELSE 'false'
+      END),
+      -- is_no_data: Markiert explizit fehlende Daten
+      FORMAT("is_no_data:%t", CASE
+        WHEN latency_seconds IS NULL OR check_method LIKE '%NO_DATA%' THEN 'true'
+        ELSE 'false'
+      END),
+      FORMAT("lineage_url:https://console.cloud.google.com/bigquery?project=%s&ws=!1m5!1m4!4m3!1s%s!2s%s!3s%s",
+        monitored_project_id, monitored_project_id, monitored_dataset_id, monitored_table_id)
+    ] AS tags
+  FROM
+    freshness_raw
+  WHERE
+    -- Filtere komplett ungültige Einträge heraus (Epoch-Bug-Schutz)
+    NOT (
+      latency_seconds IS NOT NULL
+      AND (
+        (check_method LIKE 'STREAMING%' AND latency_seconds > 604800)
+        OR (check_method LIKE 'BATCH%' AND latency_seconds > 2592000)
+        OR latency_seconds < -2592000
+      )
+    )
+),
+
+dq_base AS (
+  SELECT
+    job_start_time, job_rows_scanned, rule_name, rule_type, rule_dimension, rule_passed,
+    data_source.table_project_id AS project_id,
+    data_source.dataset_id AS dataset_id,
+    data_source.table_id AS table_id,
+    STRING(job_labels.`managed-by`) as managed_by,
+    SAFE_CAST(STRING(job_labels.`service-tier`) AS INT64) as service_tier,
+    STRING(job_labels.owner) as owner
+  FROM
+    (
+      ${dq_query_part}
+    )
+),
+
+dq_status_feed AS (
+  SELECT
+    job_start_time AS metric_timestamp,
+    FORMAT('dwh.quality.%s', LOWER(REPLACE(rule_type, ' ', '_'))) AS metric_name,
+    CAST(IF(rule_passed, 0, 1) AS FLOAT64) AS metric_value,
+    [
+      FORMAT("managed-by:%s", managed_by),
+      FORMAT("service-tier:%t", service_tier),
+      FORMAT("owner:%s", owner),
+      FORMAT("table_path:%s.%s.%s", project_id, dataset_id, table_id),
+      FORMAT("rule_name:%s", COALESCE(rule_name, rule_type)),
+      FORMAT("rule_dimension:%s", rule_dimension),
+      FORMAT("lineage_url:https://console.cloud.google.com/bigquery?project=%s&ws=!1m5!1m4!4m3!1s%s!2s%s!3s%s",
+        project_id, project_id, dataset_id, table_id)
+    ] AS tags
+  FROM
+    dq_base
+),
+
+dq_volume_feed AS (
+  SELECT DISTINCT
+    job_start_time AS metric_timestamp,
+    'dwh.volume.scanned_rows' AS metric_name,
+    CAST(job_rows_scanned AS FLOAT64) AS metric_value,
+    [
+      FORMAT("managed-by:%s", managed_by),
+      FORMAT("service-tier:%t", service_tier),
+      FORMAT("owner:%s", owner),
+      FORMAT("table_path:%s.%s.%s", project_id, dataset_id, table_id),
+      FORMAT("lineage_url:https://console.cloud.google.com/bigquery?project=%s&ws=!1m5!1m4!4m3!1s%s!2s%s!3s%s",
+        project_id, project_id, dataset_id, table_id)
+    ] AS tags
+  FROM
+    dq_base
+)
+
+SELECT * FROM freshness_feed
+UNION ALL
+SELECT * FROM dq_status_feed
+UNION ALL
+SELECT * FROM dq_volume_feed

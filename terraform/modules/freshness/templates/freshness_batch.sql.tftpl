@@ -1,0 +1,130 @@
+BEGIN
+  -- ====================================================================================
+  -- PATTERN A: BATCH FRESHNESS SCAN (Smart Content Check)
+  -- Target: ${target_project}.${target_dataset}.${target_table}
+  -- ====================================================================================
+  --
+  -- LATENCY LOGIC (v2.0):
+  -- - Latency wird gegen SLO-Deadline berechnet, NICHT gegen Scan-Zeitpunkt
+  -- - Bei DATE-Spalten: Datum wird als End-of-Day (23:59:59 UTC) interpretiert
+  -- - Bei TIMESTAMP-Spalten: Exakter Zeitstempel wird verwendet
+  -- - Scan-Verzögerungen beeinflussen die Latency NICHT
+  -- ====================================================================================
+
+  -- 1. CONFIGURATION (Alle DECLARE müssen am Anfang des Blocks stehen!)
+  DECLARE content_check_column STRING DEFAULT '${content_check_column}'; -- z.B. 'revenue'
+  DECLARE threshold_seconds INT64 DEFAULT ${freshness_threshold};
+  DECLARE slo_hour INT64 DEFAULT ${slo_hour}; -- SLO-Stunde aus schedule_bq (z.B. 7 für 07:00 UTC)
+  
+  -- Logic: Dynamic Lookback (FinOps)
+  -- Wir scannen nur so weit zurück wie nötig (SLO + 2 Tage Puffer)
+  DECLARE calculated_lookback_days INT64 DEFAULT CAST(CEIL(threshold_seconds / 86400) AS INT64) + 2;
+  
+  DECLARE max_data_ts TIMESTAMP;
+  DECLARE watermark_ts TIMESTAMP;
+  DECLARE slo_deadline TIMESTAMP;
+  DECLARE latency_seconds INT64;
+  DECLARE now_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+  
+  -- NULL-Handling Variablen (müssen hier deklariert werden, nicht später!)
+  DECLARE check_method_final STRING DEFAULT 'BATCH_CONTENT_SCAN';
+  DECLARE is_no_data BOOL DEFAULT FALSE;
+
+  -- 2. SLO-DEADLINE BERECHNEN
+  -- Die SLO-Deadline ist heute um SLO-Stunde UTC
+  SET slo_deadline = TIMESTAMP_ADD(TIMESTAMP(CURRENT_DATE()), INTERVAL slo_hour HOUR);
+
+  -- 3. SCAN (Ignoriert Future Data & Plandaten)
+  EXECUTE IMMEDIATE FORMAT("""
+    SELECT TIMESTAMP(MAX(${partition_column})) -- Cast DATE/DATETIME to TIMESTAMP
+    FROM `%s.%s.%s`
+    WHERE
+      -- TIMESTAMP() macht den Vergleich typsicher für DATE, DATETIME und TIMESTAMP Spalten
+      TIMESTAMP(${partition_column}) >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL %d DAY)) -- Partition Pruning
+      AND %s IS NOT NULL
+      AND %s != 0
+  """,
+    '${target_project}', '${target_dataset}', '${target_table}',
+    calculated_lookback_days,
+    content_check_column, content_check_column
+  )
+  INTO max_data_ts;
+
+  -- 4. NULL-HANDLING & WATERMARK NORMALISIEREN
+  -- WICHTIG: Kein Epoch-Fallback mehr! NULL = keine qualifizierten Daten gefunden
+  
+  IF max_data_ts IS NULL THEN
+    -- Keine Daten mit content_check_column != 0 gefunden
+    -- Versuche ohne Content-Check (nur Partition-Check) für Diagnose
+    EXECUTE IMMEDIATE FORMAT("""
+      SELECT TIMESTAMP(MAX(${partition_column}))
+      FROM `%s.%s.%s`
+      WHERE TIMESTAMP(${partition_column}) >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL %d DAY))
+    """,
+      '${target_project}', '${target_dataset}', '${target_table}',
+      calculated_lookback_days + 7  -- Erweiterter Lookback für Diagnose
+    )
+    INTO max_data_ts;
+    
+    IF max_data_ts IS NOT NULL THEN
+      -- Partitionen existieren, aber ohne qualifizierte Daten (content_check = 0/NULL)
+      SET check_method_final = 'BATCH_CONTENT_SCAN_NO_QUALIFIED_DATA';
+      -- Nutze trotzdem den Timestamp für Diagnose, markiere aber als Sonderfall
+    ELSE
+      -- Wirklich keine Daten in erweitertem Lookback
+      SET is_no_data = TRUE;
+      SET check_method_final = 'BATCH_CONTENT_SCAN_NO_DATA';
+    END IF;
+  END IF;
+  
+  -- Watermark normalisieren (nur wenn max_data_ts nicht NULL)
+  IF max_data_ts IS NOT NULL THEN
+    -- Wenn max_data_ts ein reines Datum ist (Zeit = 00:00:00), interpretieren wir es als End-of-Day (23:59:59 UTC)
+    -- Dies verhindert falsche Breaches bei DATE-partitionierten Tabellen
+    IF EXTRACT(HOUR FROM max_data_ts) = 0
+       AND EXTRACT(MINUTE FROM max_data_ts) = 0
+       AND EXTRACT(SECOND FROM max_data_ts) = 0 THEN
+      -- DATE-Spalte erkannt: Interpretiere als End-of-Day (23:59:59 UTC)
+      SET watermark_ts = TIMESTAMP_ADD(max_data_ts, INTERVAL 86399 SECOND); -- +23:59:59
+    ELSE
+      -- TIMESTAMP/DATETIME-Spalte: Nutze exakten Wert
+      SET watermark_ts = max_data_ts;
+    END IF;
+  ELSE
+    SET watermark_ts = NULL;
+  END IF;
+
+  -- 5. LATENCY BERECHNEN (gegen SLO-Deadline, NICHT gegen Scan-Zeit!)
+  -- Positive Latency = Daten sind älter als SLO-Deadline
+  -- Negative Latency = Daten sind neuer als SLO-Deadline (sehr gut!)
+  IF watermark_ts IS NOT NULL THEN
+    SET latency_seconds = TIMESTAMP_DIFF(slo_deadline, watermark_ts, SECOND);
+  ELSE
+    SET latency_seconds = NULL;  -- Keine Latency berechenbar ohne Daten
+  END IF;
+
+  -- 6. LOGGING
+  INSERT INTO `${governance_project_id}.${governance_dataset_id}.freshness_results`
+  (
+    monitored_project_id, monitored_dataset_id, monitored_table_id,
+    tier, owner,
+    check_method, watermark_column_name,
+    scan_timestamp, data_watermark_timestamp, latency_seconds,
+    effective_threshold_seconds, is_breach
+  )
+  VALUES
+  (
+    '${target_project}', '${target_dataset}', '${target_table}',
+    ${tier}, '${owner}',
+    check_method_final, '${partition_column}', -- Dokumentiert Check-Status und Spalte
+    now_ts,
+    watermark_ts,  -- NULL wenn keine Daten (kein Epoch-Fallback!)
+    latency_seconds,  -- NULL wenn keine Daten
+    threshold_seconds,
+    CASE
+      WHEN is_no_data THEN NULL  -- Unbekannt bei fehlenden Daten
+      ELSE (latency_seconds > threshold_seconds)
+    END
+  );
+
+END;

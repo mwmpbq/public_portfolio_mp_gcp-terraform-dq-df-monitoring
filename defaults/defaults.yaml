@@ -1,0 +1,10 @@
+tier_defaults:
+  1:
+    description: "Critical Data Tier - High availability and strict governance required."
+    sla_hours: 4
+  2:
+    description: "Standard Business Tier - Daily reporting and analytics."
+    sla_hours: 24
+  3:
+    description: "Lab / Experimental Tier - Best effort."
+    sla_hours: 48

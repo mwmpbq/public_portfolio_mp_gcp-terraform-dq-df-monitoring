@@ -1,0 +1,143 @@
+-- templates/datadog_feed.sql.tftpl
+-- ====================================================================================
+-- DATADOG METRICS FEED VIEW
+-- Vereinigt Freshness- und DQ-Metriken für den Datadog-Agent
+-- ====================================================================================
+-- WICHTIG: Enthält Schutzfilter gegen unrealistische Werte (Epoch-Bug-Protection)
+-- - latency_seconds > 604800 (7 Tage) werden als NULL behandelt
+-- - Negative latency_seconds werden gefiltert (außer bei BATCH, wo negativ = gut)
+-- - NULL-Werte werden explizit mit is_no_data Tag markiert
+-- ====================================================================================
+
+WITH freshness_feed AS (
+  SELECT
+    scan_timestamp AS metric_timestamp,
+    'dwh.freshness.latency_seconds' AS metric_name,
+    -- SCHUTZFILTER: Unrealistische Werte (>7 Tage für Streaming, >30 Tage für Batch) werden NULL
+    CASE
+      WHEN latency_seconds IS NULL THEN NULL
+      WHEN check_method LIKE 'STREAMING%' AND latency_seconds > 604800 THEN NULL  -- >7 Tage für Streaming = ungültig
+      WHEN check_method LIKE 'BATCH%' AND latency_seconds > 2592000 THEN NULL     -- >30 Tage für Batch = ungültig
+      WHEN latency_seconds < -2592000 THEN NULL  -- Negative Werte >30 Tage in Zukunft = ungültig
+      ELSE CAST(latency_seconds AS FLOAT64)
+    END AS metric_value,
+    [
+      FORMAT("service_tier:%t", tier),
+      FORMAT("owner:%t", owner),
+      FORMAT("table_path:%s.%s.%s", monitored_project_id, monitored_dataset_id, monitored_table_id),
+      -- URL-kompatible Tags (für BigQuery-Filter in Datadog)
+      FORMAT("url_bq_project:%s", monitored_project_id),
+      FORMAT("url_bq_dataset:%s", monitored_dataset_id),
+      FORMAT("url_bq_table:%s", monitored_table_id),
+      FORMAT("check_method:%t", check_method),
+      -- is_breach: NULL wenn keine Daten/ungültige Werte, sonst true/false
+      FORMAT("is_breach:%t", CASE
+        WHEN is_breach IS NULL THEN 'unknown'
+        WHEN is_breach THEN 'true'
+        ELSE 'false'
+      END),
+      -- is_no_data: Markiert explizit fehlende Daten (für Dashboard-Filter)
+      FORMAT("is_no_data:%t", CASE
+        WHEN latency_seconds IS NULL OR check_method LIKE '%NO_DATA%' THEN 'true'
+        ELSE 'false'
+      END),
+      FORMAT("watermark_column:%t", watermark_column_name),
+      -- HINWEIS: last_watermark Tag wurde entfernt, da dynamische Timestamps
+      -- die Metrik-Identität zerhacken und zu fragmentierten Timeseries führen.
+      FORMAT("lineage_url:https://console.cloud.google.com/bigquery?project=%s&ws=!1m5!1m4!4m3!1s%s!2s%s!3s%s",
+        monitored_project_id, monitored_project_id, monitored_dataset_id, monitored_table_id)
+    ] AS tags
+  FROM
+    -- DYNAMISCHER PLATZHALTER FÜR FRESHNESS
+    ${from_clause_freshness}
+  WHERE
+    -- Filtere komplett ungültige Einträge heraus (Epoch-Bug-Schutz)
+    -- Diese würden sonst die Datadog-Metriken verfälschen
+    NOT (
+      latency_seconds IS NOT NULL
+      AND (
+        (check_method LIKE 'STREAMING%' AND latency_seconds > 604800)
+        OR (check_method LIKE 'BATCH%' AND latency_seconds > 2592000)
+        OR latency_seconds < -2592000
+      )
+    )
+),
+
+dq_base AS (
+  SELECT
+    job_start_time, job_rows_scanned, rule_name, rule_type, rule_dimension, rule_passed,
+    rule_column,  -- Spaltenname für rule_name Generierung
+    rule_parameters,  -- JSON mit Regel-Parametern (z.B. min_value, regex)
+    data_source.table_project_id AS project_id,
+    data_source.dataset_id AS dataset_id,
+    data_source.table_id AS table_id,
+    job_labels.`managed-by` as managed_by,
+    job_labels.`service-tier` as service_tier,
+    job_labels.owner as owner,
+    -- Fallbacks für historische Daten ohne diese Labels
+    COALESCE(job_labels.`scan-type`, 'incremental') as scan_type,
+    COALESCE(job_labels.`dataplex-region`, 'europe-west3') as dataplex_region
+  FROM
+    -- DYNAMISCHER PLATZHALTER FÜR DQ
+    ${from_clause_dq}
+),
+
+dq_status_feed AS (
+  SELECT
+    job_start_time AS metric_timestamp,
+    -- Einheitlicher Metrik-Name für alle DQ-Regeln (ermöglicht Wildcard-Queries in Datadog)
+    'dwh.quality.rule_status' AS metric_name,
+    CAST(IF(rule_passed, 0, 1) AS FLOAT64) AS metric_value,
+    [
+      FORMAT("managed-by:%t", managed_by),
+      FORMAT("service_tier:%t", service_tier),
+      FORMAT("owner:%t", owner),
+      FORMAT("is_breach:%t", NOT rule_passed),
+      FORMAT("table_path:%s.%s.%s", project_id, dataset_id, table_id),
+      -- rule_name: Explizit > column_type > nur type (für Table-Checks ohne column)
+      FORMAT("rule_name:%t", CASE
+        WHEN rule_name IS NOT NULL THEN rule_name
+        WHEN rule_column IS NOT NULL THEN CONCAT(rule_column, '_', LOWER(REPLACE(rule_type, ' ', '_')))
+        ELSE LOWER(REPLACE(rule_type, ' ', '_'))
+      END),
+      FORMAT("rule_dimension:%t", rule_dimension),
+      -- Regel-Typ als Tag statt im Metrik-Namen (ermöglicht group by rule_type)
+      FORMAT("rule_type:%s", LOWER(REPLACE(rule_type, ' ', '_'))),
+      FORMAT("rule_column:%s", COALESCE(rule_column, 'table_level')),
+      FORMAT("rule_parameters:%s", COALESCE(TO_JSON_STRING(rule_parameters), '{}')),
+      FORMAT("lineage_url:https://console.cloud.google.com/bigquery?project=%s&ws=!1m5!1m4!4m3!1s%s!2s%s!3s%s",
+        project_id, project_id, dataset_id, table_id),
+      -- Dataplex Scan URL (direkter Link zum DQ Scan Ergebnis)
+      FORMAT("dataplex_url:https://console.cloud.google.com/dataplex/govern/data-profiling-and-quality/quality/obs-dq-%s-%s-%s;location=%s?project=${governance_project_id}",
+        LEFT(scan_type, 3),
+        REPLACE(table_id, '_', '-'),
+        SUBSTR(TO_HEX(MD5(CONCAT(project_id, '-', dataset_id))), 1, 8),
+        dataplex_region)
+    ] AS tags
+  FROM
+    dq_base
+),
+
+dq_volume_feed AS (
+  SELECT DISTINCT
+    job_start_time AS metric_timestamp,
+    'dwh.volume.scanned_rows' AS metric_name,
+    CAST(job_rows_scanned AS FLOAT64) AS metric_value,
+    [
+      FORMAT("managed-by:%t", managed_by),
+      FORMAT("service_tier:%t", service_tier),
+      FORMAT("owner:%t", owner),
+      FORMAT("table_path:%s.%s.%s", project_id, dataset_id, table_id),
+      FORMAT("lineage_url:https://console.cloud.google.com/bigquery?project=%s&ws=!1m5!1m4!4m3!1s%s!2s%s!3s%s",
+        project_id, project_id, dataset_id, table_id)
+    ] AS tags
+  FROM
+    dq_base
+)
+
+-- FINAL UNION
+SELECT * FROM freshness_feed
+UNION ALL
+SELECT * FROM dq_status_feed
+UNION ALL
+SELECT * FROM dq_volume_feed

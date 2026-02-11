@@ -1,0 +1,147 @@
+BEGIN
+  -- ====================================================================================
+  -- PATTERN B: HIGH-VOLUME STREAMING SCAN (Timezone Aware + Active Window)
+  -- Target: ${target_project}.${target_dataset}.${target_table}
+  -- ====================================================================================
+  --
+  -- LATENCY LOGIC (v2.1):
+  -- - Bei STREAMING messen wir gegen CURRENT_TIMESTAMP (anders als BATCH!)
+  -- - Grund: Streaming-Daten sollten quasi-live sein, daher ist "wie alt sind die
+  --   neuesten Daten gerade?" die richtige Frage
+  -- - threshold_seconds definiert die maximal erlaubte Verzögerung
+  -- - Beispiel: threshold_seconds=1800 (30min) → Breach wenn Daten > 30min alt
+  --
+  -- ACTIVE WINDOW (v2.1 - NEU):
+  -- - Optional: Wenn active_window_start_hour/end_hour konfiguriert sind
+  -- - Außerhalb des Fensters: is_breach = NULL (kein Alert, Metriken werden erfasst)
+  -- - Beispiel: active_window 8-23 → Nachts (23:00-08:00) keine Breaches
+  -- - Unterstützt auch über-Mitternacht Fenster (z.B. 22-6)
+  -- - Wenn nicht konfiguriert: 24/7 Bewertung (Standardverhalten)
+  -- ====================================================================================
+
+  -- 1. CONFIGURATION (Alle DECLARE müssen am Anfang des Blocks stehen!)
+  DECLARE timestamp_column STRING DEFAULT '${timestamp_column}'; -- z.B. 'od_date_cet'
+  DECLARE source_timezone STRING DEFAULT '${source_timezone}';   -- z.B. 'Europe/Berlin'
+  DECLARE threshold_seconds INT64 DEFAULT ${freshness_threshold};
+  
+  -- Lookback hardcoded auf 6h für Streaming (Performance), oder variable falls nötig
+  DECLARE lookback_hours INT64 DEFAULT 6;
+  
+  DECLARE max_data_ts TIMESTAMP;
+  DECLARE latency_seconds INT64;
+  DECLARE now_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+  
+  -- NULL-Handling Variablen (müssen hier deklariert werden, nicht später!)
+  DECLARE check_method_final STRING DEFAULT 'STREAMING_HIGH_VOL';
+  DECLARE is_no_data BOOL DEFAULT FALSE;
+  
+  -- Active Window Variablen (optional: wenn NULL = 24/7 Bewertung)
+  -- Start/End als INT64 oder NULL wenn nicht konfiguriert
+  DECLARE active_window_start INT64 DEFAULT %{ if active_window_start_hour != null }${active_window_start_hour}%{ else }NULL%{ endif };
+  DECLARE active_window_end INT64 DEFAULT %{ if active_window_end_hour != null }${active_window_end_hour}%{ else }NULL%{ endif };
+  DECLARE window_timezone STRING DEFAULT '${active_window_timezone}';
+  DECLARE current_local_hour INT64;
+  DECLARE is_in_active_window BOOL DEFAULT TRUE;  -- Default: immer aktiv (24/7)
+
+  -- 1b. ACTIVE WINDOW CHECK (optional)
+  -- Wenn ein Zeitfenster konfiguriert ist, prüfen ob wir uns darin befinden.
+  -- Außerhalb des Fensters: is_breach = NULL (kein Alert, aber Metriken werden erfasst)
+  IF active_window_start IS NOT NULL AND active_window_end IS NOT NULL THEN
+    -- Aktuelle lokale Stunde berechnen
+    SET current_local_hour = EXTRACT(HOUR FROM CURRENT_TIMESTAMP() AT TIME ZONE window_timezone);
+    
+    -- Fenster-Logik: Unterstützt normale (8-23) und über-Mitternacht (22-6) Fenster
+    IF active_window_start < active_window_end THEN
+      -- Normales Fenster (z.B. 8-23): aktiv wenn Stunde >= start UND < end
+      SET is_in_active_window = (current_local_hour >= active_window_start
+                                 AND current_local_hour < active_window_end);
+    ELSE
+      -- Fenster über Mitternacht (z.B. 22-6): aktiv wenn Stunde >= start ODER < end
+      SET is_in_active_window = (current_local_hour >= active_window_start
+                                 OR current_local_hour < active_window_end);
+    END IF;
+    
+    -- Check-Methode anpassen wenn außerhalb des Fensters
+    IF NOT is_in_active_window THEN
+      SET check_method_final = CONCAT(check_method_final, '_OUTSIDE_WINDOW');
+    END IF;
+  END IF;
+
+  -- 2. SCAN (Robuste Typ-Behandlung für DATE, DATETIME und TIMESTAMP)
+  -- WICHTIG: DATETIME wird mit source_timezone konvertiert!
+  -- TIMESTAMP() funktioniert für STRING/DATE/DATETIME, nicht direkt für TIMESTAMP
+  EXECUTE IMMEDIATE FORMAT("""
+    SELECT MAX(
+      -- Konvertierung mit Timezone-Support für DATETIME und DATE
+      -- TIMESTAMP(datetime, tz) interpretiert den Wert in der angegebenen Zeitzone
+      TIMESTAMP(SAFE_CAST(%s AS DATETIME), '%s')
+    )
+    FROM `%s.%s.%s`
+    WHERE
+      -- Performance: Partition Pruning auf letzte N Stunden
+      TIMESTAMP(SAFE_CAST(%s AS DATETIME), '%s') >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL %d HOUR)
+  """,
+    timestamp_column, source_timezone,
+    '${target_project}', '${target_dataset}', '${target_table}',
+    timestamp_column, source_timezone, lookback_hours
+  )
+  INTO max_data_ts;
+
+  -- 3. NULL-HANDLING & LATENCY BERECHNEN
+  -- WICHTIG: Kein Epoch-Fallback mehr! NULL = keine Daten im Lookback-Fenster
+  -- Dies kann passieren bei: leerer Tabelle, Schema-Änderung, Timezone-Konvertierungsfehler
+  
+  IF max_data_ts IS NULL THEN
+    -- Kein Datenpunkt im 6h-Lookback gefunden
+    -- Versuche erweitertes 24h-Lookback für Diagnose
+    EXECUTE IMMEDIATE FORMAT("""
+      SELECT MAX(TIMESTAMP(SAFE_CAST(%s AS DATETIME), '%s'))
+      FROM `%s.%s.%s`
+      WHERE TIMESTAMP(SAFE_CAST(%s AS DATETIME), '%s') >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
+    """,
+      timestamp_column, source_timezone,
+      '${target_project}', '${target_dataset}', '${target_table}',
+      timestamp_column, source_timezone)
+    INTO max_data_ts;
+    
+    IF max_data_ts IS NOT NULL THEN
+      -- Daten existieren, aber außerhalb des 6h-Fensters
+      SET latency_seconds = TIMESTAMP_DIFF(now_ts, max_data_ts, SECOND);
+      SET check_method_final = 'STREAMING_HIGH_VOL_EXTENDED_LOOKBACK';
+    ELSE
+      -- Wirklich keine Daten in 24h: Markiere als NO_DATA
+      SET latency_seconds = NULL;
+      SET is_no_data = TRUE;
+      SET check_method_final = 'STREAMING_HIGH_VOL_NO_DATA';
+    END IF;
+  ELSE
+    -- Normaler Fall: Daten im 6h-Lookback gefunden
+    SET latency_seconds = TIMESTAMP_DIFF(now_ts, max_data_ts, SECOND);
+  END IF;
+
+  -- 4. LOGGING
+  INSERT INTO `${governance_project_id}.${governance_dataset_id}.freshness_results`
+  (
+    monitored_project_id, monitored_dataset_id, monitored_table_id,
+    tier, owner,
+    check_method, watermark_column_name,
+    scan_timestamp, data_watermark_timestamp, latency_seconds,
+    effective_threshold_seconds, is_breach
+  )
+  VALUES
+  (
+    '${target_project}', '${target_dataset}', '${target_table}',
+    ${tier}, '${owner}',
+    check_method_final, '${timestamp_column}', -- Dokumentiert Check-Status und Spalte
+    now_ts,
+    max_data_ts,  -- NULL wenn keine Daten (kein Epoch-Fallback!)
+    latency_seconds,  -- NULL wenn keine Daten
+    threshold_seconds,
+    CASE
+      WHEN is_no_data THEN NULL              -- Unbekannt bei fehlenden Daten
+      WHEN NOT is_in_active_window THEN NULL -- Außerhalb des aktiven Fensters: kein Breach
+      ELSE (latency_seconds > threshold_seconds)
+    END
+  );
+
+END;

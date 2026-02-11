@@ -1,0 +1,22 @@
+id: "mkt_channel_source_master_full"
+description: "Consolidated view of all marketing channels and sources for attribution modeling."
+tier: 1
+pii: false
+
+product_owner:
+  name: "Growth Engine Team"
+  email: "growth-engine@example.com"
+
+key_stakeholder: "CMO Office"
+
+outbound_sla:
+  freshness: "08:00 UTC"
+  availability: "99.9%"
+  correctness:
+    scan_scope:
+      # Defines how much history is scanned for data quality
+      granularity: "daily"
+      offset: 0
+    checks:
+      - "row_count > 0"
+      - "null_percentage(channel_id) < 0.01"

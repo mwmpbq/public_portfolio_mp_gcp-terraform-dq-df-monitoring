@@ -1,0 +1,38 @@
+name: "🛡️ Governance CI"
+
+on:
+  pull_request:
+    branches: [ "master" ]
+    # Pipeline läuft nur, wenn relevante Dateien geändert wurden
+    paths:
+      - 'tables/**'
+      - 'defaults/**'
+      - 'dictionary/**'
+      - 'scripts/**'
+      - 'requirements.txt'
+      - '.github/workflows/ci_governance.yml'
+
+jobs:
+  validate-rules:
+    name: "Validate Policies & Configs"
+    runs-on: ubuntu-latest
+    
+    steps:
+      # 1. Code auschecken
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # 2. Python Setup
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+          cache: 'pip' # Beschleunigt zukünftige Runs
+
+      # 3. Installation
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+
+      # 4. Validierung der Tabellen & Defaults
+      - name: Validate Tables & Defaults
+        run: python scripts/validate_tables.py

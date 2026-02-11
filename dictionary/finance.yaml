@@ -1,0 +1,7 @@
+terms:
+  net_revenue:
+    description: "Revenue after tax and before discounts."
+    type: decimal
+  gross_margin:
+    description: "Net Revenue minus COGS."
+    type: decimal

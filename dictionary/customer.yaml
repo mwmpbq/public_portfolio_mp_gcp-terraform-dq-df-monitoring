@@ -1,0 +1,9 @@
+terms:
+  customer_id:
+    description: "Unique internal identifier for a customer account."
+    pii: false
+    type: string
+  email_hash:
+    description: "SHA-256 hash of the customer email for matching."
+    pii: false 
+    type: string

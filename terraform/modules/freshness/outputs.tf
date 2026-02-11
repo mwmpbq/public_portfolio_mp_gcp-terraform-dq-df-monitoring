@@ -1,0 +1,1 @@
+# Leere outputs.tf für das Modul freshness
