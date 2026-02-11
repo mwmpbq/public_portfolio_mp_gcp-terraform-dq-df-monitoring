@@ -1,6 +1,7 @@
 # GCP Data Governance & Monitoring Framework
 
 ![Language](https://img.shields.io/badge/Python-3.9+-blue?logo=python&logoColor=white)
+![IaC](https://img.shields.io/badge/Terraform-1.5+-844FBA?logo=terraform&logoColor=white)
 ![Framework](https://img.shields.io/badge/Dataform-Core-orange?logo=google-cloud&logoColor=white)
 ![Cloud](https://img.shields.io/badge/Google_Cloud-Platform-red?logo=google-cloud&logoColor=white)
 ![CI/CD](https://img.shields.io/badge/GitHub_Actions-CI-2088FF?logo=github-actions&logoColor=white)
